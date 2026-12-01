@@ -528,3 +528,13 @@ async fn integration_test_restart() {
         "The daemon should have stopped for the end of the test."
     );
 }
+
+#[test]
+fn unit_test_proc_get_cmd_shell() {
+    let (_shell_type, shell_name) =
+        proc_get_cmd_shell().expect("proc_get_cmd_shell should resolve parent process");
+    assert!(
+        !shell_name.is_empty(),
+        "Expected a non-empty parent process name"
+    );
+}

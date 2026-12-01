@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::os::windows::process::CommandExt;
 
 extern crate sysinfo;
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, ProcessRefreshKind, System, UpdateKind};
 
 extern crate simple_error;
 use simple_error::SimpleError;
@@ -39,79 +39,57 @@ use crate::util::*;
  *          Upon failure the Result contains a SimpleError.
  */
 pub fn proc_get_cmd_shell() -> Result<(CmdShell, String), SimpleError> {
-    let mut cmd_shell_type: CmdShell = CmdShell::Unknown;
-    let mut cmd_shell_nm: String = "UnknownCmdShell".to_string();
     let my_pid: Pid = Pid::from_u32(std::process::id());
 
-    // establish the system process list
-    let mut sys = System::new_all();
-    sys.refresh_all();
-
-    // loop though the process list to find our process ID
-    let mut found_my_pid: bool = false;
-    for (next_pid, process) in sys.processes() {
-        if next_pid == &my_pid {
-            found_my_pid = true;
-            let my_parent_pid: Pid = match process.parent() {
-                Some(parent_id) => parent_id,
-                None => {
-                    return Err(SimpleError::new(
-                        "Got invalid parent process ID from the process list.",
-                    ));
-                }
-            };
-
-            // loop though the process list to find our parent process ID
-            let mut found_parent_pid: bool = false;
-            for (next_par_pid, par_process) in sys.processes() {
-                if next_par_pid == &my_parent_pid {
-                    found_parent_pid = true;
-                    cmd_shell_nm = par_process.name().to_string();
-
-                    // Set any known command shell name
-                    if cmd_shell_nm.to_lowercase().starts_with("bash") {
-                        cmd_shell_type = CmdShell::Bash;
-                    } else if cmd_shell_nm.to_lowercase().starts_with("sh") {
-                        cmd_shell_type = CmdShell::Sh;
-                    } else if cmd_shell_nm.to_lowercase().starts_with("ksh") {
-                        cmd_shell_type = CmdShell::Korn;
-                    } else if cmd_shell_nm.to_lowercase().starts_with("zsh") {
-                        cmd_shell_type = CmdShell::Zshell;
-                    } else if cmd_shell_nm.to_lowercase().starts_with("csh") {
-                        cmd_shell_type = CmdShell::Cshell;
-                    } else if cmd_shell_nm.to_lowercase().starts_with("tcsh") {
-                        cmd_shell_type = CmdShell::Tenex;
-                    } else if cmd_shell_nm.to_lowercase().starts_with("pwsh") {
-                        cmd_shell_type = CmdShell::PowerShellDotNet;
-                    } else if cmd_shell_nm.to_lowercase().starts_with("powershell") {
-                        cmd_shell_type = CmdShell::PowerShellExe;
-                    } else if cmd_shell_nm.to_lowercase().starts_with("cmd") {
-                        cmd_shell_type = CmdShell::WindowsCmd;
-                    } else {
-                        cmd_shell_type = CmdShell::Unknown;
-                    }
-
-                    // after we find our parent pid, stop seaching process list
-                    break;
-                } // end found our parent process ID
-            } // end iteration of process list to find our parent
-
-            if !found_parent_pid {
-                return Err(SimpleError::new(
-                    "Unable to find our parent process in the process list.",
-                ));
-            }
-
-            // after we find my_pid, stop seaching process list
-            break;
-        } // end found our own process ID
-    } // end iteration of process list to find our own process
-
-    if !found_my_pid {
+    // Refresh only our process and its parent instead of scanning the entire system.
+    let mut sys = System::new();
+    if !sys.refresh_process(my_pid) {
         return Err(SimpleError::new(
             "Unable to find our current process in the process list.",
         ));
     }
+    let my_parent_pid: Pid = match sys.process(my_pid).and_then(|p| p.parent()) {
+        Some(parent_id) => parent_id,
+        None => {
+            return Err(SimpleError::new(
+                "Got invalid parent process ID from the process list.",
+            ));
+        }
+    };
+
+    if !sys.refresh_process(my_parent_pid) {
+        return Err(SimpleError::new(
+            "Unable to find our parent process in the process list.",
+        ));
+    }
+    let par_process = sys.process(my_parent_pid).ok_or_else(|| {
+        SimpleError::new("Unable to find our parent process in the process list.")
+    })?;
+    let cmd_shell_nm = par_process.name().to_string();
+    let cmd_shell_lower = cmd_shell_nm.to_lowercase();
+
+    // Set any known command shell name
+    let cmd_shell_type = if cmd_shell_lower.starts_with("bash") {
+        CmdShell::Bash
+    } else if cmd_shell_lower.starts_with("sh") {
+        CmdShell::Sh
+    } else if cmd_shell_lower.starts_with("ksh") {
+        CmdShell::Korn
+    } else if cmd_shell_lower.starts_with("zsh") {
+        CmdShell::Zshell
+    } else if cmd_shell_lower.starts_with("csh") {
+        CmdShell::Cshell
+    } else if cmd_shell_lower.starts_with("tcsh") {
+        CmdShell::Tenex
+    } else if cmd_shell_lower.starts_with("pwsh") {
+        CmdShell::PowerShellDotNet
+    } else if cmd_shell_lower.starts_with("powershell") {
+        CmdShell::PowerShellExe
+    } else if cmd_shell_lower.starts_with("cmd") {
+        CmdShell::WindowsCmd
+    } else {
+        CmdShell::Unknown
+    };
 
     Ok((cmd_shell_type, cmd_shell_nm))
 }
@@ -128,36 +106,32 @@ pub fn proc_get_cmd_shell() -> Result<(CmdShell, String), SimpleError> {
  *          - Command used to run the process
  */
 pub fn proc_get_daemon_info() -> DaemonProcInfo {
-    // get the pid if this user has an existing daemon
-    let my_daemon_pid_opt: Option<Pid> = read_pid_for_user();
-
-    // loop through the process list
-    let mut sys = System::new_all();
-    sys.refresh_all();
-    for (next_pid, next_process) in sys.processes() {
-        // is this a zowe daemon process?
-        if next_process.name().to_lowercase().contains("node")
+    // Only inspect the daemon PID recorded for this user; avoid scanning all processes.
+    if let Some(daemon_pid) = read_pid_for_user() {
+        let mut sys = System::new();
+        if sys.refresh_process_specifics(
+            daemon_pid,
+            ProcessRefreshKind::new().with_cmd(UpdateKind::Always),
+        ) && let Some(next_process) = sys.process(daemon_pid)
+            && next_process.name().to_lowercase().contains("node")
             && next_process.cmd().len() > 2
             && next_process.cmd()[1].to_lowercase().contains("zowe")
             && next_process.cmd()[2].to_lowercase() == LAUNCH_DAEMON_OPTION
         {
-            // ensure we have found the daemon for the current user
-            if my_daemon_pid_opt.is_some() && &my_daemon_pid_opt.unwrap() == next_pid {
-                // convert the process's command line from a vector to a string
-                let mut proc_cmd: String = String::new();
-                for cmd_part in next_process.cmd() {
-                    proc_cmd.push_str(cmd_part);
-                    proc_cmd.push(' ');
-                }
-
-                // return the info for the daemon that belongs to the current user
-                return DaemonProcInfo {
-                    is_running: true,
-                    name: next_process.name().to_string(),
-                    pid: next_pid.to_string(),
-                    cmd: proc_cmd,
-                };
+            // convert the process's command line from a vector to a string
+            let mut proc_cmd: String = String::new();
+            for cmd_part in next_process.cmd() {
+                proc_cmd.push_str(cmd_part);
+                proc_cmd.push(' ');
             }
+
+            // return the info for the daemon that belongs to the current user
+            return DaemonProcInfo {
+                is_running: true,
+                name: next_process.name().to_string(),
+                pid: daemon_pid.to_string(),
+                cmd: proc_cmd,
+            };
         }
     }
     DaemonProcInfo {
